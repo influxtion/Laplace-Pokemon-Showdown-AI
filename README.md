@@ -23,6 +23,7 @@ Run `git switch OU` to work on that version.
 
 Laplace reached a historical peak of **2231 Elo / ~83.3 GXE** on the
 [Pokémon Showdown](https://pokemonshowdown.com/) Gen 9 Random Battle ladder.
+It received over 400k+ views on social media. 
 
 The bot utilizes MCTS and a trained value net to rank actions. Every turn, it guesses the opponents' hidden stats (items, abilities, stats, etc) and guesses forward with a real Gen 9 engine, picking from the pooled result. 
 
