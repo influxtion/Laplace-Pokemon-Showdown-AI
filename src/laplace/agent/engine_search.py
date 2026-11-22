@@ -1,9 +1,9 @@
 ﻿r"""EnginePlayer -- determinized MCTS over poke-engine. This is the bot.
 
 Per turn:
-  1. sample N_DETERMINIZATIONS concrete opponent teams consistent with what's revealed
+  1. allocate a world count and duration, then sample concrete opponent teams consistent with what's revealed
      (poke_engine_adapter.build_state),
-  2. MCTS each for SEARCH_TIME_MS,
+  2. MCTS each for the allocated duration, optionally in a bounded process pool,
   3. pool the root policies,
   4. run the guard/rerank pipeline over the pooled ranking,
   5. play the survivor.
@@ -23,6 +23,7 @@ instrumentation, nothing read back, so moves are identical with and without one
 attached. live_analysis.LiveAnalyzer is the shipped consumer.
 """
 
+import os
 import re
 import time
 from collections import namedtuple
@@ -54,6 +55,17 @@ def _spe_mult(boost):
 
 _Opt = namedtuple("_Opt", "move_choice visits")
 _Res = namedtuple("_Res", "side_one side_two total_visits")
+
+
+def search_cpu_layout():
+    """Bound ladder concurrency to available CPUs and the previous eight-thread budget."""
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    budget = max(1, min(cpus, 8))
+    workers = min(4, budget)
+    return workers, max(1, budget // workers)
 
 
 # Every move slot in a serialised State is "<ID>;<disabled>;<pp>". This blanks the pp field.
@@ -139,6 +151,7 @@ class EnginePlayer(Player):
                  value_margin=11.0, value_on_force_switch=False, value_boost_margin=0.0,
                  value_case_fix=True,
                  tera_min_wins=1, parallel_worlds=False, use_joint_sets=True,
+                 adaptive_search=False, search_workers=None,
                  mix_root=False, mix_frac=0.75, mix_collapse_eps=0.03, robust_vote=True,
                  absorb_guard=True, futility_guard=True, gamble_guard=False,
                  observer=None, **kwargs):
@@ -205,9 +218,11 @@ class EnginePlayer(Player):
         # 64% ungated. Humans tera aggressively and the mirror can't price the tempo lost
         # holding it in a tera race. Reverted to 1; knob kept for study at higher det counts.
         self.tera_min_wins = tera_min_wins
-        # Search all worlds concurrently in a process pool (see module top). Same wall
-        # clock buys N_DETERMINIZATIONS x the search.
+        # Search worlds through a persistent, bounded process pool (see module top).
         self.parallel_worlds = parallel_worlds
+        self.adaptive_search = adaptive_search
+        self.search_workers = search_workers or min(self.N_DETERMINIZATIONS, 12)
+        self._search_budget = None
         # Sample complete counted joint sets rather than composing from marginals.
         # Distributionally correct; came out of the compute-matched Foul Play diagnosis.
         self.use_joint_sets = use_joint_sets
@@ -265,8 +280,19 @@ class EnginePlayer(Player):
 
     def _pool(self):
         if self._executor is None:
-            self._executor = ProcessPoolExecutor(max_workers=min(self.N_DETERMINIZATIONS, 12))
+            self._executor = ProcessPoolExecutor(max_workers=self.search_workers)
         return self._executor
+
+    def _turn_search_budget(self, battle):
+        """Foul Play-style breadth/depth allocation, relative to our normal world count."""
+        worlds, time_ms = self.N_DETERMINIZATIONS, self.SEARCH_TIME_MS
+        if self.adaptive_search:
+            opp = battle.opponent_active_pokemon
+            if (len(battle.opponent_team) <= 3 and opp is not None
+                    and not opp.fainted and not opp.moves):
+                worlds *= 2
+                time_ms = max(1, time_ms // 2)
+        return worlds, time_ms
 
     def _load_value_model(self, path):
         import torch
@@ -560,8 +586,11 @@ class EnginePlayer(Player):
         speed_hints = self._opp_speed.get(battle.battle_tag, {})
         item_hints = self._opp_item.get(battle.battle_tag, {})
 
-        n = self.N_DETERMINIZATIONS
-        self._emit("search_start", worlds=n, time_ms=self.SEARCH_TIME_MS,
+        n, time_ms = self._turn_search_budget(battle)
+        self._search_budget = {"worlds": n, "time_ms": time_ms,
+                               "workers": self.search_workers if self.parallel_worlds else 1,
+                               "threads": self.THREADS}
+        self._emit("search_start", worlds=n, time_ms=time_ms,
                    threads=self.THREADS, parallel=self.parallel_worlds)
 
         searched = []            # (state, result) from whichever search path ran
@@ -576,7 +605,7 @@ class EnginePlayer(Player):
                                         pending=self._pending.get(battle.battle_tag),
                                         use_joint=self.use_joint_sets)
                     fut = self._pool().submit(_search_world, state.to_string(),
-                                              self.SEARCH_TIME_MS, self.THREADS)
+                                              time_ms, self.THREADS)
                     jobs.append((state, fut))
                 except (KeyboardInterrupt, SystemExit):
                     raise
@@ -586,7 +615,7 @@ class EnginePlayer(Player):
             for i, (state, fut) in enumerate(jobs):
                 t0 = time.perf_counter()
                 try:
-                    raw = fut.result(timeout=self.SEARCH_TIME_MS / 1000 * 4 + 10)
+                    raw = fut.result(timeout=time_ms / 1000 * 4 + 10)
                 except (KeyboardInterrupt, SystemExit):
                     raise
                 except BaseException:
@@ -609,7 +638,7 @@ class EnginePlayer(Player):
                                         opp_item_hints=item_hints,
                                         pending=self._pending.get(battle.battle_tag),
                                         use_joint=self.use_joint_sets)
-                    res = monte_carlo_tree_search(state, self.SEARCH_TIME_MS,
+                    res = monte_carlo_tree_search(state, time_ms,
                                                   threads=self.THREADS)
                 except (KeyboardInterrupt, SystemExit):
                     raise
@@ -1402,7 +1431,9 @@ class EnginePlayer(Player):
         }
         if ms is not None:
             entry["ms"] = round(ms, 1)
-        # Total MCTS volume behind this decision. The per-turn BUDGET is fixed in
+        if self._search_budget is not None:
+            entry["search_budget"] = dict(self._search_budget)
+        # Total MCTS volume behind this decision. Each world's budget is in
         # milliseconds, so when the machine is loaded or thermally throttled the turn still
         # takes ~the same time while quietly buying fewer iterations -- measured +6.9% turn
         # time drift over one 4-hour run, with no record of the visits lost. Without this,

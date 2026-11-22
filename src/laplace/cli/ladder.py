@@ -85,7 +85,7 @@ from poke_env import AccountConfiguration, ShowdownServerConfiguration
 from poke_env.concurrency import handle_threaded_coroutines
 from poke_env.data import to_id_str
 
-from laplace.agent.engine_search import EnginePlayer
+from laplace.agent.engine_search import EnginePlayer, search_cpu_layout
 
 # Checks if fork actually loaded
 if FORK_MODE:
@@ -155,10 +155,10 @@ def build_agent(account, fork=False, cls=EnginePlayer, **extra):
     point can run the SHIPPED config with a different Player subclass or one extra kwarg
     (analyze_battle passes the live-analysis player) without forking this function -- a copy
     would silently drift."""
-    # poke-engine needs no trained model; it searches the position directly. Ladder is one
-    # game at a time, so we spend a generous per-turn budget: more determinizations and
-    # threads than the throughput-tuned benchmark default, ~1-2s/turn, well inside the move
-    # timer. record=True keeps per-turn traces, dumped next to the replay for mining.
+    # Distribute at most eight CPU threads across persistent world workers. Unknown
+    # early positions get twice as many half-length searches. record=True saves
+    # the actual budget and visits for comparison.
+    workers, threads = search_cpu_layout()
     value_path = paths.VALUE_NET
     # Settings that were all decided the hard way:
     #
@@ -170,14 +170,16 @@ def build_agent(account, fork=False, cls=EnginePlayer, **extra):
     #
     # Fork mode spends 600ms/world vs 150 stock: informed search converts time into strength
     # where the stock eval provably can't (budget falsified twice for stock; fork600 vs
-    # stock120 = 71.7%/60). ~5s/turn at det8 sequential -- inside the timer, but with less
-    # bank cushion in very long games.
+    # stock120 = 71.7%/60 under the old sequential configuration). The parallel
+    # configuration needs its own strength validation; that result is historical.
     kwargs = dict(
         account_configuration=account,
         server_configuration=ShowdownServerConfiguration,
         battle_format=BATTLE_FORMAT,
         start_timer_on_battle_start=True,   # an AFK opponent can't stall us out
-        n_determinizations=8, search_time_ms=600 if fork else 150, threads=8, record=True,
+        n_determinizations=8, search_time_ms=600 if fork else 150,
+        threads=threads, search_workers=workers, parallel_worlds=True,
+        adaptive_search=True, record=True,
         value_model_path=value_path if os.path.exists(value_path) else None,
         value_boost_margin=0,
         robust_vote=False, mix_root=True, mix_frac=0.9,

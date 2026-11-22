@@ -47,7 +47,7 @@ structured, and you can weight your guesses by how the generator actually works.
 1. **Read the state.** [`poke-env`](https://github.com/hsahovic/poke-env) tracks what the server
    has revealed: moves, items, HP, boosts, hazards, weather, field conditions.
 
-2. **Fill in the unknowns.** The bot samples eight complete opponent teams with real items,
+2. **Fill in the unknowns.** The bot normally samples eight complete opponent teams with real items,
    abilities, moves and Tera types, drawn from Random Battle usage counts and filtered against
    everything seen so far. The filter is the interesting part: it folds in revealed moves, Choice
    locks inferred from move history, and Choice Scarf verdicts read off turn order (Random Battle
@@ -56,7 +56,11 @@ structured, and you can weight your guesses by how the generator actually works.
 
 3. **Search each world.** Each sampled team goes to
    [`poke-engine`](https://github.com/pmariglia/poke-engine), a fast Rust Gen 9 engine running
-   MCTS at 150 ms per world, roughly 2M visits a turn in total. Damage, priority, hazards,
+   MCTS at 150 ms per world (600 ms with `--fork`). Worlds run in a persistent process pool,
+   using up to four workers and eight total engine threads, bounded by available CPUs.
+   With at most three opponents revealed and no moves known on the living active opponent,
+   it samples sixteen worlds for half as long. Traces record the actual budget, visits, and decision time;
+   playing strength under these settings still needs a fresh comparison. Damage, priority, hazards,
    residuals, abilities, turn order and Terastallization are modelled exactly, and MCTS handles
    the simultaneous-move turn properly where plain minimax would let the opponent peek at our move.
 
